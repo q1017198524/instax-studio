@@ -1,0 +1,321 @@
+name: Build Instax Studio installers and publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: '要发布的版本号，例如 2.8.18（不要加 v）'
+        required: true
+        type: string
+      publish_release:
+        description: '构建完成后同时创建 GitHub Release 并公开更新'
+        required: true
+        default: true
+        type: boolean
+      release_notes:
+        description: '本次更新内容；留空时由 GitHub 自动生成'
+        required: false
+        type: string
+  # 只在手动触发或推送 v* 标签时发布；普通提交不自动构建。
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instax-studio-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_CHANNEL: stable
+  APP_VERSION: 2.8.18
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    outputs:
+      app_version: ${{ steps.app-version.outputs.value }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: app-version
+        shell: bash
+        env:
+          DISPATCH_VERSION: ${{ inputs.app_version }}
+        run: |
+          if [[ -n "${DISPATCH_VERSION:-}" ]]; then
+            VERSION="$DISPATCH_VERSION"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$APP_VERSION"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version: $VERSION"
+            exit 1
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Download bundled handwriting fonts
+        run: bash scripts/download_fonts.sh
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK platforms and licenses
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
+          yes | sdkmanager --licenses
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Create Android runner project
+        run: flutter create --platforms=android --org com.instax.studio --project-name instax_studio runtime_project
+
+      - name: Apply Instax Studio app files
+        run: |
+          rm -rf runtime_project/test
+          cp pubspec.yaml runtime_project/pubspec.yaml
+          cp lib/main.dart runtime_project/lib/main.dart
+          cp assets_app_icon.png runtime_project/assets_app_icon.png
+          mkdir -p runtime_project/assets
+          cp -R assets/. runtime_project/assets/
+          python - <<'PYCODE'
+          from pathlib import Path
+          import os, re
+          version = os.environ["APP_VERSION"]
+          build_number = os.environ["GITHUB_RUN_NUMBER"]
+          pubspec = Path("runtime_project/pubspec.yaml")
+          content = pubspec.read_text(encoding="utf-8")
+          content, count = re.subn(r"(?m)^version:\s*\d+\.\d+\.\d+\+\d+\s*$", f"version: {version}+{build_number}", content, count=1)
+          if count != 1:
+              raise SystemExit("Could not update Android package version")
+          pubspec.write_text(content, encoding="utf-8")
+          main = Path("runtime_project/lib/main.dart")
+          source = main.read_text(encoding="utf-8")
+          source, count = re.subn(r"const String _fallbackAppVersion = '[^']+';", f"const String _fallbackAppVersion = '{version}';", source, count=1)
+          if count != 1:
+              raise SystemExit("Could not update app fallback version")
+          main.write_text(source, encoding="utf-8")
+          manifest = Path("runtime_project/android/app/src/main/AndroidManifest.xml")
+          content = manifest.read_text(encoding="utf-8")
+          content = re.sub(r'android:label="[^"]*"', 'android:label="Instax Studio"', content, count=1)
+          if 'android.permission.INTERNET' not in content:
+              content = re.sub(r'(<application\b)', lambda match: '  <uses-permission android:name="android.permission.INTERNET" />\n' + match.group(1), content, count=1)
+          if 'android.permission.WRITE_EXTERNAL_STORAGE' not in content:
+              content = re.sub(r'(<application\b)', lambda match: '  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n' + match.group(1), content, count=1)
+          manifest.write_text(content, encoding="utf-8")
+          kotlin = Path("runtime_project/android/app/src/main/kotlin/com/instax/studio/instax_studio/MainActivity.kt")
+          kotlin.parent.mkdir(parents=True, exist_ok=True)
+          kotlin.write_text(Path("platform/android/MainActivity.kt").read_text(encoding="utf-8"), encoding="utf-8")
+          gradle_kts = Path("runtime_project/android/app/build.gradle.kts")
+          gradle_groovy = Path("runtime_project/android/app/build.gradle")
+          gradle = gradle_kts if gradle_kts.exists() else gradle_groovy
+          content = gradle.read_text(encoding="utf-8")
+          if "androidx.exifinterface:exifinterface" not in content:
+              dependency = '    implementation("androidx.exifinterface:exifinterface:1.4.2")' if gradle.suffix == ".kts" else '    implementation "androidx.exifinterface:exifinterface:1.4.2"'
+              content = re.sub(r"dependencies\s*\{", lambda m: m.group(0) + "\n" + dependency, content, count=1)
+          gradle.write_text(content, encoding="utf-8")
+          PYCODE
+
+      - name: Disable release lint (Android Lint crashes on some plugins)
+        run: |
+          cat >> runtime_project/android/build.gradle.kts <<'EOF'
+
+          subprojects {
+              tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }
+          }
+          EOF
+
+      - name: Configure stable Android release signing
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ] || [ -z "$ANDROID_STORE_PASSWORD" ]; then
+            echo "Release signing secrets are required for published releases. See 更新与发布_配置指南_2.8.18.md."
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > runtime_project/android/app/instax-release.jks
+          cat > runtime_project/android/key.properties <<EOF
+          storePassword=$ANDROID_STORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          storeFile=instax-release.jks
+          EOF
+          python scripts/configure_android_signing.py runtime_project/android/app
+
+      - name: Resolve packages and generate launcher icon
+        working-directory: runtime_project
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          dart run flutter_launcher_icons -f ../flutter_launcher_icons_android.yaml
+
+      - name: Build release APK
+        working-directory: runtime_project
+        run: flutter build apk --release --dart-define=INSTAX_GITHUB_REPOSITORY=${{ github.repository }}
+
+      - name: Rename APK for delivery
+        run: |
+          mkdir -p dist
+          cp runtime_project/build/app/outputs/flutter-apk/app-release.apk "dist/InstaxStudio_Android_${APP_VERSION}.apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: InstaxStudio-Android-APK
+          path: dist/InstaxStudio_Android_${{ steps.app-version.outputs.value }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows:
+    name: Build Windows EXE and installer
+    runs-on: windows-latest
+    outputs:
+      app_version: ${{ steps.app-version.outputs.value }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: app-version
+        shell: pwsh
+        env:
+          DISPATCH_VERSION: ${{ inputs.app_version }}
+        run: |
+          if ($env:DISPATCH_VERSION) {
+            $ResolvedVersion = $env:DISPATCH_VERSION
+          } elseif ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $ResolvedVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $ResolvedVersion = $env:APP_VERSION
+          }
+          if ($ResolvedVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $ResolvedVersion" }
+          "value=$ResolvedVersion" >> $env:GITHUB_OUTPUT
+          "APP_VERSION=$ResolvedVersion" >> $env:GITHUB_ENV
+
+      - name: Download bundled handwriting fonts
+        shell: pwsh
+        run: ./scripts/download_fonts.ps1
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Create Windows runner project
+        run: flutter create --platforms=windows --org com.instax.studio --project-name instax_studio runtime_project
+
+      - name: Apply Instax Studio app files
+        shell: pwsh
+        run: |
+          if (Test-Path runtime_project/test) { Remove-Item runtime_project/test -Recurse -Force }
+          Copy-Item pubspec.yaml runtime_project/pubspec.yaml -Force
+          Copy-Item lib/main.dart runtime_project/lib/main.dart -Force
+          Copy-Item assets_app_icon.png runtime_project/assets_app_icon.png -Force
+          New-Item -ItemType Directory -Force -Path runtime_project/assets | Out-Null
+          Copy-Item assets/* runtime_project/assets/ -Recurse -Force
+          $Version = $env:APP_VERSION
+          $BuildNumber = $env:GITHUB_RUN_NUMBER
+          $Pubspec = 'runtime_project/pubspec.yaml'
+          $PubspecText = Get-Content $Pubspec -Raw
+          $PubspecText = [regex]::Replace($PubspecText, '(?m)^version:\s*\d+\.\d+\.\d+\+\d+\s*$', "version: $Version+$BuildNumber", 1)
+          Set-Content -Path $Pubspec -Value $PubspecText -Encoding UTF8
+          $MainFile = 'runtime_project/lib/main.dart'
+          $MainText = Get-Content $MainFile -Raw
+          $MainText = [regex]::Replace($MainText, "const String _fallbackAppVersion = '[^']+';", "const String _fallbackAppVersion = '$Version';", 1)
+          Set-Content -Path $MainFile -Value $MainText -Encoding UTF8
+          $mainCpp = 'runtime_project/windows/runner/main.cpp'
+          if (Test-Path $mainCpp) {
+            $mainCppText = Get-Content $mainCpp -Raw
+            $mainCppText = $mainCppText -replace 'L"instax_studio"', 'L"Instax Studio"'
+            Set-Content -Path $mainCpp -Value $mainCppText -Encoding UTF8
+          }
+
+      - name: Resolve packages and generate app icon
+        working-directory: runtime_project
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          dart run flutter_launcher_icons -f ../flutter_launcher_icons_windows.yaml
+
+      - name: Build Windows release
+        working-directory: runtime_project
+        run: flutter build windows --release --dart-define=INSTAX_GITHUB_REPOSITORY=${{ github.repository }}
+
+      - name: Package portable Windows build
+        shell: pwsh
+        run: |
+          $releaseDir = "runtime_project/build/windows/x64/runner/Release"
+          if (!(Test-Path "$releaseDir/instax_studio.exe")) {
+            throw "Windows executable was not generated: $releaseDir/instax_studio.exe"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$releaseDir/*" -DestinationPath "dist/InstaxStudio_Windows_Portable_$env:APP_VERSION.zip" -Force
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build Windows installer EXE
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { throw "Inno Setup compiler not found: $iscc" }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "/DSourceDir=$PWD\runtime_project\build\windows\x64\runner\Release" "/DOutputDir=$PWD\dist" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
+      - name: Upload Windows installer and portable build
+        uses: actions/upload-artifact@v7
+        with:
+          name: InstaxStudio-Windows-EXE
+          path: |
+            dist/InstaxStudio_Setup_${{ steps.app-version.outputs.value }}.exe
+            dist/InstaxStudio_Windows_Portable_${{ steps.app-version.outputs.value }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub release assets
+    permissions:
+      contents: write
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    needs:
+      - build-android
+      - build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish installers to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.build-android.outputs.app_version }}
+          target_commitish: ${{ github.sha }}
+          body: ${{ inputs.release_notes }}
+          generate_release_notes: ${{ inputs.release_notes == '' }}
+          files: release-assets/*

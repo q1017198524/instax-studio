@@ -1,0 +1,25 @@
+﻿# Flutter / Dart
+.dart_tool/
+.packages
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Windows build output
+runtime_project/
+dist/
+# Downloaded licensed handwriting fonts (retrieved by build scripts)
+
+# Android release signing - NEVER commit
+key.properties
+*.jks
+*.keystore
+
+# Local build output
+release/
