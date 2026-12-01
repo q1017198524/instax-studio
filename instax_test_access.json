@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-01T10:55:00Z",
+  "minVersion": "2.8.62",
+  "maintenance": false,
+  "notice": "欢迎参加 Instax Studio 内测。本轮体验期限为首次激活后的 30 天。",
+  "devices": [
+    {
+      "deviceId": "IS-5BE3625E7B27E00AB24BE31A",
+      "testerId": "OWNER-WIN",
+      "enabled": true
+    }
+  ]
+}
